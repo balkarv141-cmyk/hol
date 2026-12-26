@@ -1,0 +1,295 @@
+name: Build APK
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/gagan/nightclock
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+            namespace 'com.gagan.nightclock'
+            compileSdk 34
+            defaultConfig { applicationId 'com.gagan.nightclock'; minSdk 26; targetSdk 33; versionCode 1; versionName '1.0' }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+            <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
+            <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+            <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+            <application android:label="रात की घड़ी" android:theme="@android:style/Theme.Material.NoActionBar">
+              <activity android:name=".MainActivity" android:exported="true">
+                <intent-filter>
+                  <action android:name="android.intent.action.MAIN"/>
+                  <category android:name="android.intent.category.LAUNCHER"/>
+                </intent-filter>
+              </activity>
+              <activity android:name=".ClockActivity" android:showWhenLocked="true" android:turnScreenOn="true"
+                android:excludeFromRecents="true" android:launchMode="singleInstance"
+                android:theme="@android:style/Theme.Black.NoTitleBar.Fullscreen"/>
+              <service android:name=".ClockService"/>
+            </application>
+          </manifest>
+          EOF
+          J=app/src/main/java/com/gagan/nightclock
+          cat > $J/MainActivity.java <<'EOF'
+          package com.gagan.nightclock;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.Settings;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+            private LinearLayout box;
+            private void button(String name, Runnable r) {
+              Button b = new Button(this); b.setText(name); b.setOnClickListener(v -> r.run()); box.addView(b);
+            }
+            private void pick(int style) {
+              getSharedPreferences("s", 0).edit().putInt("style", style).apply();
+              Toast.makeText(this, "चुन लिया", Toast.LENGTH_SHORT).show();
+            }
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              box = new LinearLayout(this); box.setOrientation(LinearLayout.VERTICAL); box.setPadding(40, 100, 40, 40);
+              button("सुई घड़ी", () -> pick(0));
+              button("डिजिटल घड़ी", () -> pick(1));
+              button("रिंग घड़ी", () -> pick(2));
+              String[] names = {"तितलियाँ", "पक्षी", "मछलीघर", "चमकते मोती", "जुगनू", "बारिश"};
+              for (int i = 0; i < names.length; i++) { final int n = i + 3; button(names[i], () -> pick(n)); }
+              button("बारिश आवाज़ के साथ", () -> pick(9));
+              button("1. Permission दें", () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                  Uri.parse("package:" + getPackageName()))));
+              button("2. चालू करें", () -> {
+                if (!Settings.canDrawOverlays(this)) { Toast.makeText(this, "पहले Permission दें", Toast.LENGTH_LONG).show(); return; }
+                startForegroundService(new Intent(this, ClockService.class));
+                Toast.makeText(this, "चालू हो गया। अब स्क्रीन बंद करें", Toast.LENGTH_LONG).show();
+              });
+              button("बंद करें", () -> stopService(new Intent(this, ClockService.class)));
+              button("देखें", () -> startActivity(new Intent(this, ClockActivity.class)));
+              ScrollView scroll = new ScrollView(this); scroll.addView(box); setContentView(scroll);
+              if (Build.VERSION.SDK_INT >= 33) requestPermissions(new String[]{"android.permission.POST_NOTIFICATIONS"}, 1);
+            }
+          }
+          EOF
+          cat > $J/ClockService.java <<'EOF'
+          package com.gagan.nightclock;
+          import android.app.*;
+          import android.content.*;
+          import android.os.*;
+
+          public class ClockService extends Service {
+            private final Handler handler = new Handler(Looper.getMainLooper());
+            private final Runnable show = () -> startActivity(new Intent(this, ClockActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            private final BroadcastReceiver receiver = new BroadcastReceiver() {
+              @Override public void onReceive(Context c, Intent i) {
+                handler.removeCallbacks(show);
+                boolean open = ClockActivity.current != null;
+                if (open) ClockActivity.current.finish();
+                // power button dobara dabane par screen sach mein band ho jati hai
+                if (!open && Intent.ACTION_SCREEN_OFF.equals(i.getAction())) handler.postDelayed(show, 600);
+              }
+            };
+            @Override public void onCreate() {
+              super.onCreate();
+              NotificationChannel ch = new NotificationChannel("c", "रात की घड़ी", NotificationManager.IMPORTANCE_LOW);
+              getSystemService(NotificationManager.class).createNotificationChannel(ch);
+              startForeground(1, new Notification.Builder(this, "c").setContentTitle("रात की घड़ी चालू है")
+                  .setSmallIcon(android.R.drawable.ic_lock_idle_alarm).build());
+              IntentFilter f = new IntentFilter(Intent.ACTION_SCREEN_OFF);
+              f.addAction(Intent.ACTION_USER_PRESENT);
+              registerReceiver(receiver, f);
+            }
+            @Override public int onStartCommand(Intent i, int flags, int id) { return START_STICKY; }
+            @Override public void onDestroy() { handler.removeCallbacks(show); unregisterReceiver(receiver); super.onDestroy(); }
+            @Override public IBinder onBind(Intent i) { return null; }
+          }
+          EOF
+          cat > $J/ClockActivity.java <<'EOF'
+          package com.gagan.nightclock;
+          import android.app.Activity;
+          import android.content.Context;
+          import android.graphics.*;
+          import android.os.Bundle;
+          import android.view.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class ClockActivity extends Activity {
+            static ClockActivity current;
+            @Override protected void onCreate(Bundle state) {
+              super.onCreate(state);
+              current = this;
+              getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+              WindowManager.LayoutParams lp = getWindow().getAttributes();
+              lp.screenBrightness = 0.05f;
+              getWindow().setAttributes(lp);
+              int style = getSharedPreferences("s", 0).getInt("style", 0);
+              View v;
+              if (style < 3) {
+                v = new ClockView(this, style);
+                v.setOnClickListener(x -> finish());
+              } else {
+                android.webkit.WebView w = new android.webkit.WebView(this);
+                w.setBackgroundColor(Color.BLACK);
+                w.getSettings().setJavaScriptEnabled(true);
+                w.getSettings().setMediaPlaybackRequiresUserGesture(false);
+                w.loadUrl("file:///android_asset/index.html#" + (style == 9 ? "8s" : "" + style));
+                w.setOnTouchListener((x, e) -> { if (e.getAction() == MotionEvent.ACTION_UP) finish(); return true; });
+                v = w;
+              }
+              setContentView(v);
+              v.setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                  | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
+            }
+            @Override protected void onUserLeaveHint() { finish(); }
+            @Override public void finish() { if (current == this) current = null; super.finish(); }
+            @Override protected void onDestroy() { if (current == this) current = null; super.onDestroy(); }
+
+            static class ClockView extends View {
+              private final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+              private final int style;
+              ClockView(Context c, int style) { super(c); this.style = style; setBackgroundColor(Color.BLACK); }
+              private void line(Canvas c, float x, float y, double turn, float from, float to, float w, int color) {
+                double a = turn * Math.PI * 2;
+                float sx = (float) Math.sin(a), sy = (float) -Math.cos(a);
+                p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(w); p.setColor(color);
+                c.drawLine(x + sx * from, y + sy * from, x + sx * to, y + sy * to, p);
+              }
+              private void text(Canvas c, String s, float x, float y, float size, int color) {
+                p.setStyle(Paint.Style.FILL); p.setTextSize(size); p.setColor(color); p.setTextAlign(Paint.Align.CENTER);
+                c.drawText(s, x, y, p);
+              }
+              @Override protected void onDraw(Canvas c) {
+                Calendar t = Calendar.getInstance();
+                float sec = t.get(Calendar.SECOND), min = t.get(Calendar.MINUTE) + sec / 60,
+                    hour = t.get(Calendar.HOUR) + min / 60;
+                // screen par nishan na pade, isliye har minute thoda khiskao
+                int step = t.get(Calendar.MINUTE) % 10;
+                float x = getWidth() / 2f + (step - 5) * 3, y = getHeight() / 2f + (step - 5) * 6,
+                    r = Math.min(getWidth(), getHeight()) * 0.43f;
+                String time = new SimpleDateFormat("hh:mm", Locale.US).format(t.getTime());
+                String date = new SimpleDateFormat("EEEE, d MMMM", new Locale("hi", "IN")).format(t.getTime());
+                p.setStrokeCap(Paint.Cap.ROUND);
+                if (style == 0) {
+                  int green = 0xFF8DFFB8;
+                  for (int i = 0; i < 60; i++) line(c, x, y, i / 60.0, r * (i % 5 == 0 ? .91f : .96f), r, i % 5 == 0 ? 9 : 3, green);
+                  for (int i = 1; i <= 12; i++) {
+                    double a = i / 12.0 * Math.PI * 2;
+                    text(c, "" + i, x + (float) Math.sin(a) * r * .77f, y - (float) Math.cos(a) * r * .77f + r * .06f, r * .17f, green);
+                  }
+                  line(c, x, y, hour / 12, 0, r * .48f, 22, green);
+                  line(c, x, y, min / 60, 0, r * .68f, 14, green);
+                  line(c, x, y, sec / 60, 0, r * .85f, 5, 0xFFFF6B5A);
+                } else if (style == 1) {
+                  text(c, time, x, y, r * .72f, 0xFFFFB347);
+                  text(c, date, x, y + r * .35f, r * .13f, 0xFFC9822E);
+                } else {
+                  float[] v = {hour / 12, min / 60, sec / 60};
+                  int[] col = {0xFF4FB4FF, 0xFFB183FF, 0xFFFF6FAE};
+                  for (int i = 0; i < 3; i++) {
+                    float q = r * (1 - i * .11f);
+                    p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(r * .05f); p.setColor(col[i]);
+                    c.drawArc(x - q, y - q, x + q, y + q, -90, v[i] * 360, false, p);
+                  }
+                  text(c, time, x, y + r * .1f, r * .34f, Color.WHITE);
+                }
+                postInvalidateDelayed(500);
+              }
+            }
+          }
+          EOF
+          mkdir -p app/src/main/assets
+          curl -sSfL https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js -o app/src/main/assets/three.min.js
+          cat > app/src/main/assets/index.html <<'HTMLEOF'
+          <!doctype html>
+          <html lang="hi"><head><meta charset="utf-8">
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+          <title>रात की स्क्रीन</title>
+          <meta name="claude:search" content="काली स्क्रीन पर चलने वाले रात की 3 घड़ियाँ (सुई, डिजिटल, रिंग) और 3D एनिमेशन: तितलियाँ, पक्षी, मछलीघर, मोती, जुगनू और बारिश। Night screen, always-on display demo.">
+          <style>
+          :root{color-scheme:dark;--bg:#000;--ink:#eef4ff;--panel:#0e131a}
+          html,body{margin:0;height:100%;background:var(--bg);color:var(--ink);font:15px system-ui,sans-serif;overflow:hidden}
+          canvas{display:block}
+          #clk{position:fixed;top:calc(28px + env(safe-area-inset-top,0px));left:0;right:0;text-align:center;font-size:44px;font-weight:200;text-shadow:0 0 18px #7dbbff;pointer-events:none}
+          #p{position:fixed;left:0;right:0;bottom:0;background:var(--panel);padding:12px 12px calc(12px + env(safe-area-inset-bottom,0px));border-radius:18px 18px 0 0;display:grid;grid-template-columns:repeat(3,1fr);gap:6px}
+          #p[hidden]{display:none}
+          button{font:inherit;color:var(--ink);background:#19212c;border:1px solid #2b3848;border-radius:10px;padding:10px 4px}
+          button[aria-pressed=true]{border-color:#7dffb2;color:#7dffb2}
+          </style></head><body>
+          <div id="clk"></div><div id="p"></div>
+          <script src="three.min.js"></script>
+          <script>
+          const T=THREE,TAU=Math.PI*2,R=(a=1)=>(Math.random()-.5)*a;
+          const ren=new T.WebGLRenderer({antialias:true});ren.setPixelRatio(Math.min(devicePixelRatio,2));ren.outputEncoding=T.sRGBEncoding;document.body.prepend(ren.domElement);
+          const cam=new T.PerspectiveCamera(45,1,.1,100);
+          function size(){ren.setSize(innerWidth,innerHeight);cam.aspect=innerWidth/innerHeight;cam.position.z=cam.aspect<1?14:10;cam.updateProjectionMatrix()}
+          addEventListener('resize',size);size();
+          const std=(c,o={})=>new T.MeshStandardMaterial(Object.assign({color:c,roughness:.35,metalness:.3},o));
+          function mesh(g,m,p,x=0,y=0,z=0){const o=new T.Mesh(g,m);o.position.set(x,y,z);p.add(o);return o}
+          const ball=(r,m,p,x,y,z)=>mesh(new T.SphereGeometry(r,32,24),m,p,x,y,z);
+          function tex(w,h,f){const c=document.createElement('canvas');c.width=w;c.height=h;f(c.getContext('2d'));return new T.CanvasTexture(c)}
+          const glow=col=>tex(64,64,x=>{const g=x.createRadialGradient(32,32,0,32,32,32);g.addColorStop(0,'#fff');g.addColorStop(.25,col);g.addColorStop(1,'#0000');x.fillStyle=g;x.fillRect(0,0,64,64)});
+          function spr(col,s,p){const o=new T.Sprite(new T.SpriteMaterial({map:glow(col),blending:T.AdditiveBlending,depthWrite:false}));o.scale.setScalar(s);p.add(o);return o}
+          let sound=false,ac,last=0;
+          function tip(){if(!sound||Date.now()-last<320)return;last=Date.now();const o=ac.createOscillator(),g=ac.createGain(),n=ac.currentTime;o.frequency.setValueAtTime(1400,n);o.frequency.exponentialRampToValueAtTime(550,n+.09);g.gain.setValueAtTime(.12,n);g.gain.exponentialRampToValueAtTime(.001,n+.12);o.connect(g).connect(ac.destination);o.start(n);o.stop(n+.13)}
+
+          function wing(h){return tex(256,256,x=>{const g=x.createRadialGradient(10,128,10,90,128,190);g.addColorStop(0,`hsl(${h} 100% 75%)`);g.addColorStop(.6,`hsl(${h+25} 95% 52%)`);g.addColorStop(1,'#160a22');x.fillStyle=g;x.beginPath();x.moveTo(4,128);x.bezierCurveTo(70,-30,290,0,230,90);x.quadraticCurveTo(200,135,110,135);x.bezierCurveTo(240,160,170,290,60,225);x.closePath();x.fill();x.strokeStyle='#160a2299';x.lineWidth=3;for(let i=0;i<7;i++){x.beginPath();x.moveTo(8,130);x.quadraticCurveTo(110,70+i*18,240,15+i*38);x.globalCompositeOperation='source-atop';x.stroke()}x.fillStyle='#fff';for(let i=0;i<14;i++){x.beginPath();x.arc(215-i*i*.5,35+i*14,4,0,TAU);x.fill()}})}
+          function flyer(S,n,build,flap,speed){const a=[];for(let i=0;i<n;i++){const g=new T.Group(),w=[];[-1,1].forEach(s=>{const h=new T.Group();g.add(h);build(h,s,i);w.push([h,s])});S.add(g);a.push({g,w,o:i*2.4})}
+          return t=>a.forEach((b,i)=>{const u=t*speed+b.o;b.g.position.set(Math.sin(u)*3,Math.sin(u*1.7+i)*3.5,Math.cos(u)*3);b.g.rotation.y=u+Math.PI/2;b.w.forEach(([h,s])=>h.rotation.z=s*Math.sin(t*flap+b.o)*.9)})}
+
+          function clock(kind){return S=>{const c=document.createElement('canvas');c.width=c.height=1024;const x=c.getContext('2d'),tx=new T.CanvasTexture(c);tx.encoding=T.sRGBEncoding;const p=mesh(new T.PlaneGeometry(7.2,7.2),new T.MeshBasicMaterial({map:tx,transparent:true}),S,0,.8);
+          const line=(a,r1,r2,w,col)=>{x.strokeStyle=col;x.lineWidth=w;x.lineCap='round';x.shadowColor=col;x.shadowBlur=24;x.beginPath();x.moveTo(512+Math.sin(a)*r1,512-Math.cos(a)*r1);x.lineTo(512+Math.sin(a)*r2,512-Math.cos(a)*r2);x.stroke()};
+          const text=(v,X,Y,z,col,wt=400)=>{x.fillStyle=col;x.shadowColor=col;x.shadowBlur=28;x.font=`${wt} ${z}px system-ui,sans-serif`;x.textAlign='center';x.textBaseline='middle';x.fillText(v,X,Y)};
+          return()=>{p.scale.setScalar(Math.min(1,cam.aspect*1.6));const d=new Date(),sec=d.getSeconds()+d.getMilliseconds()/1000,m=d.getMinutes()+sec/60,h=d.getHours()%12+m/60,two=n=>String(n).padStart(2,'0'),hm=two(d.getHours()%12||12)+':'+two(d.getMinutes()),day=d.toLocaleDateString('hi-IN',{weekday:'long',day:'numeric',month:'long'});x.clearRect(0,0,1024,1024);
+          if(kind===0){const g='#8dffb8';for(let i=0;i<60;i++)line(i/60*TAU,i%5?470:450,490,i%5?4:12,i%5?'#2c7a52':g);for(let i=1;i<=12;i++){const a=i/12*TAU;text(i,512+Math.sin(a)*380,512-Math.cos(a)*380,88,g,600)}line(h/12*TAU,0,230,30,g);line(m/60*TAU,0,330,18,g);line(sec/60*TAU,-60,420,6,'#ff6b5a');text('●',512,512,50,g)}
+          if(kind===1){text(hm,512,450,300,'#ffb347',200);text(two(d.getSeconds())+'  '+(d.getHours()<12?'AM':'PM'),512,650,80,'#c9822e');text(day,512,760,58,'#c9822e')}
+          if(kind===2){[[h/12,470,'#4fb4ff'],[m/60,420,'#b183ff'],[sec/60,370,'#ff6fae']].forEach(([v,r,col])=>{x.shadowBlur=0;x.strokeStyle='#141a24';x.lineWidth=26;x.beginPath();x.arc(512,512,r,0,TAU);x.stroke();x.strokeStyle=x.shadowColor=col;x.shadowBlur=26;x.lineCap='round';x.beginPath();x.arc(512,512,r,-TAU/4,-TAU/4+v*TAU);x.stroke()});text(hm,512,500,190,'#eef4ff',300);text(day,512,640,42,'#9fb0c8')}
+          tx.needsUpdate=true}}}
+          const scenes={
+          'सुई घड़ी':clock(0),'डिजिटल घड़ी':clock(1),'रिंग घड़ी':clock(2),
+          'तितलियाँ':S=>{const f=flyer(S,6,(h,s,i)=>{const m=mesh(new T.PlaneGeometry(1.4,1.4),new T.MeshBasicMaterial({map:wing(i*55+10),transparent:true,side:T.DoubleSide,alphaTest:.1}),h,s*.7);m.rotation.x=-Math.PI/2;m.scale.x=s;ball(.08,std(0x221122),h,0,0,0).scale.set(1,1,7)},9,.4);S.rotation.x=.7;return f},
+          'पक्षी':S=>{const moon=spr('#9fc4ff',5,S);moon.position.set(2,4,-6);const m=std(0xdbe8ff,{side:T.DoubleSide});S.rotation.x=.25;return flyer(S,8,(h,s)=>{const sh=new T.Shape();sh.moveTo(0,.25);sh.quadraticCurveTo(s*.9,.5,s*1.5,-.3);sh.quadraticCurveTo(s*.7,-.05,0,-.25);mesh(new T.ShapeGeometry(sh),m,h).rotation.x=Math.PI/2;ball(.16,m,h,0,0,0).scale.set(1,.9,3)},6,.35)},
+          'मछलीघर':S=>{const fish=Array.from({length:7},(_,i)=>{const g=new T.Group(),col=new T.Color().setHSL([.07,.58,.93,.14,.45,.02,.75][i],.9,.55),m=std(col,{metalness:.5,roughness:.3,emissive:col.clone().multiplyScalar(.2),side:T.DoubleSide});ball(.5,m,g,0,0,0).scale.set(1.5,.8,.45);const tail=new T.Group();tail.position.x=-.65;g.add(tail);mesh(new T.ConeGeometry(.45,.8,24),m,tail,-.3).rotation.z=-Math.PI/2;tail.scale.z=.12;mesh(new T.ConeGeometry(.25,.5,16),m,g,0,.5).scale.z=.15;[-.2,.2].forEach(z=>{ball(.1,std(0xffffff),g,.45,.1,z);ball(.055,std(0x000000),g,.5,.1,z*1.35)});g.scale.setScalar(.7+Math.random()*.4);S.add(g);return{g,tail,o:i*1.9,y:4-i*1.3,v:.25+Math.random()*.2}});
+          const bm=new T.MeshStandardMaterial({color:0xbfe8ff,transparent:true,opacity:.45,roughness:.1,metalness:.6}),bub=Array.from({length:30},()=>ball(.05+Math.random()*.08,bm,S,R(7),R(14),R(3)));
+          return t=>{fish.forEach(f=>{const u=t*f.v+f.o;f.g.position.set(Math.sin(u)*3,f.y+Math.sin(u*2)*.4,Math.cos(u)*1.5);f.g.rotation.y=Math.atan2(Math.sin(u)*1.5,Math.cos(u)*3);f.tail.rotation.y=Math.sin(t*7+f.o)*.45});bub.forEach((b,i)=>b.position.y=-7+(t*(.5+i%5*.2)+i*.9)%14)}},
+          'चमकते मोती':S=>{const g=new T.Group();S.add(g);const core=ball(1.6,std(0x5a7dff,{metalness:.9,roughness:.15,emissive:0x14205a}),g,0,0,0),h=spr('#3a5cff',9,g);const a=Array.from({length:24},(_,i)=>ball(.18,std(0xffffff,{metalness:.8,roughness:.1}),g,0,0,0));return t=>{const s=1+Math.sin(t*1.3)*.2;core.scale.setScalar(s);h.scale.setScalar(8*s);a.forEach((b,i)=>{const u=i/24*TAU+t*.5;b.position.set(Math.cos(u)*3*s,Math.sin(u*3+t)*.6,Math.sin(u)*3*s)});g.rotation.x=.4}},
+          'जुगनू':S=>{const a=Array.from({length:70},()=>({s:spr('#d8ff3a',.5,S),x:R(9),y:R(12),z:R(8),v:.3+Math.random()}));return t=>a.forEach(p=>{p.s.position.set(p.x+Math.sin(t*p.v+p.z),p.y+Math.cos(t*p.v*.7+p.x),p.z);p.s.material.opacity=(Math.sin(t*2*p.v+p.y)+1)/2})},
+          'बारिश':S=>{const m=std(0x9fd0ff,{emissive:0x10304a}),a=Array.from({length:140},()=>mesh(new T.CylinderGeometry(.012,.025,.5),m,S,R(10),R(14),R(8)));const rm=new T.MeshBasicMaterial({color:0x5aa8ff,side:T.DoubleSide,transparent:true}),rings=Array.from({length:8},(_,i)=>{const r=mesh(new T.RingGeometry(.9,1,48),rm.clone(),S,R(6),-4.5,R(4));r.rotation.x=-1.25;return r});return t=>{a.forEach((d,i)=>d.position.y=7-((t*(7+i%4)+i*.77)%14));rings.forEach((r,i)=>{const q=(t*.8+i/8)%1;r.scale.setScalar(.1+q*1.3);r.material.opacity=1-q});if(t%.6<.05)tip()}}
+          };
+          const bar=document.getElementById('p');let S,run;
+          function btn(n,f){const b=document.createElement('button');b.textContent=n;b.onclick=()=>f(b);bar.append(b);return b}
+          function show(n,b){if(S)S.traverse(o=>{o.geometry&&o.geometry.dispose()});S=new T.Scene();S.add(new T.HemisphereLight(0xbfd4ff,0x221a30,.9));const l=new T.DirectionalLight(0xffffff,1.1);l.position.set(3,5,6);S.add(l);run=scenes[n](S);document.getElementById('clk').hidden=n.includes('घड़ी');[...bar.children].forEach(e=>e.removeAttribute('aria-pressed'));b.setAttribute('aria-pressed',true)}
+          const list=Object.keys(scenes).map(n=>btn(n,b=>show(n,b)));
+          btn('आवाज़ बंद',b=>{sound=!sound;if(sound){ac=ac||new AudioContext();ac.resume()}b.textContent=sound?'आवाज़ चालू':'आवाज़ बंद'});
+          let dim=0;btn('रोशनी कम करें',()=>{dim=(dim+1)%3;const v=[1,.55,.25][dim];ren.domElement.style.opacity=v;document.getElementById('clk').style.opacity=v});
+          btn('पूरी स्क्रीन',async()=>{bar.hidden=true;try{await document.documentElement.requestFullscreen()}catch(e){}try{await navigator.wakeLock.request('screen')}catch(e){}});
+          ren.domElement.onclick=()=>bar.hidden=!bar.hidden;
+          show(Object.keys(scenes)[0],list[0]);
+          if(location.hash){const n=parseInt(location.hash.slice(1));show(Object.keys(scenes)[n],list[n]);bar.hidden=true;if(location.hash.endsWith('s')){sound=true;ac=new AudioContext()}}
+          ren.setAnimationLoop(ms=>{run(ms/1000);ren.render(S,cam);document.getElementById('clk').textContent=new Date().toLocaleTimeString('en-IN',{hour:'2-digit',minute:'2-digit'})});
+          </script></body></html>
+          HTMLEOF
+
+      - name: Build
+        run: gradle :app:assembleDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NightClock-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
